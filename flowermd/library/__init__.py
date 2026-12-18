@@ -37,6 +37,7 @@ from .polymers import (
     PolyEthylene,
 )
 from .simulations.phantom_walk import PhantomWalk
+from .simulations.ppa import PrimitivePathAnalysis
 from .simulations.tensile import Tensile
 from .surfaces import Graphene
 from .systems import (

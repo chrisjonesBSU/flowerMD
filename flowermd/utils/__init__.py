@@ -2,6 +2,7 @@
 """Helpful utility functions for use with flowerMD."""
 
 from .actions import (
+    BondCrossingMonitor,
     PullParticles,
     ScaleEpsilon,
     ScaleSigma,
