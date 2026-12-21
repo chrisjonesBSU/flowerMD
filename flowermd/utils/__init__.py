@@ -3,6 +3,7 @@
 
 from .actions import (
     BondCrossingMonitor,
+    ChainMonitor,
     PullParticles,
     ScaleEpsilon,
     ScaleSigma,

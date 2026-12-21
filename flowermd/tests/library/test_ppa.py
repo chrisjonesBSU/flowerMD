@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from flowermd.library import PrimitivePathAnalysis
-from flowermd.library.simulations.ppa import linear_chains
+from flowermd.library.simulations.ppa import _linear_chains
 from flowermd.tests import BaseTest
 
 
@@ -47,10 +47,10 @@ def random_walk(n, seed=0):
 
 class TestPrimitivePathAnalysis(BaseTest):
     def test_linear_chains(self):
-        chains = linear_chains(6, [[4, 5], [1, 2], [0, 1], [3, 4]])
+        chains = _linear_chains(6, [[4, 5], [1, 2], [0, 1], [3, 4]])
         assert [c.tolist() for c in chains] == [[0, 1, 2], [3, 4, 5]]
         with pytest.raises(ValueError):
-            linear_chains(3, [[0, 1], [1, 2], [2, 0]])
+            _linear_chains(3, [[0, 1], [1, 2], [2, 0]])
 
     def test_free_chain_straightens(self):
         frame = chains_frame([random_walk(40)])

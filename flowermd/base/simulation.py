@@ -548,7 +548,9 @@ class Simulation(hoomd.simulation.Simulation):
                 elif shift_by:
                     force.params[k]["epsilon"] = epsilon + shift_by
 
-    def adjust_sigma(self, scale_by=None, shift_by=None, type_filter=None):
+    def adjust_sigma(
+        self, scale_by=None, shift_by=None, type_filter=None, scale_r_cut=False
+    ):
         """Adjust the sigma parameter of the Lennard-Jones pair force.
 
         Parameters
@@ -559,6 +561,9 @@ class Simulation(hoomd.simulation.Simulation):
             The amount to shift sigma by.
         type_filter : list of str, default None
             A list of particle pair types to apply the adjustment to.
+        scale_r_cut : bool, default False
+            Also scale each adjusted pair's r_cut by new sigma / old sigma,
+            e.g. to keep a WCA cutoff at 2^(1/6) sigma.
 
         """
         forces = self._pair_force()
@@ -567,14 +572,19 @@ class Simulation(hoomd.simulation.Simulation):
                 if type_filter and k not in type_filter:
                     continue
                 try:
-                    epsilon = force.params[k]["epsilon"]
+                    force.params[k]["epsilon"]
                 except KeyError:
                     continue
-                epsilon = force.params[k]["sigma"]
+                sigma = force.params[k]["sigma"]
                 if scale_by:
-                    force.params[k]["sigma"] = epsilon * scale_by
+                    new_sigma = sigma * scale_by
                 elif shift_by:
-                    force.params[k]["sigma"] = epsilon + shift_by
+                    new_sigma = sigma + shift_by
+                else:
+                    continue
+                force.params[k]["sigma"] = new_sigma
+                if scale_r_cut:
+                    force.r_cut[k] = force.r_cut[k] * new_sigma / sigma
 
     def _initialize_thermostat(self, thermostat_kwargs):
         """Initialize the thermostat used by the simulation.

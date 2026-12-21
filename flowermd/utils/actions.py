@@ -1,6 +1,8 @@
 import hoomd
 import numpy as np
 
+from flowermd.utils import calculations
+
 
 class StdOutLogger(hoomd.custom.Action):
     def __init__(self, n_steps, sim):
@@ -67,12 +69,15 @@ class ScaleEpsilon(hoomd.custom.Action):
 
 
 class ScaleSigma(hoomd.custom.Action):
-    def __init__(self, sim, scale_factor):
+    def __init__(self, sim, scale_factor, scale_r_cut=False):
         self.scale_factor = scale_factor
         self.sim = sim
+        self.scale_r_cut = scale_r_cut
 
     def act(self, timestep):
-        self.sim.adjust_sigma(scale_by=self.scale_factor)
+        self.sim.adjust_sigma(
+            scale_by=self.scale_factor, scale_r_cut=self.scale_r_cut
+        )
 
 
 class ShiftEpsilon(hoomd.custom.Action):
@@ -85,12 +90,25 @@ class ShiftEpsilon(hoomd.custom.Action):
 
 
 class ShiftSigma(hoomd.custom.Action):
-    def __init__(self, sim, shift_by):
+    def __init__(self, sim, shift_by, scale_r_cut=False):
         self.shift_by = shift_by
         self.sim = sim
+        self.scale_r_cut = scale_r_cut
 
     def act(self, timestep):
-        self.sim.adjust_sigma(shift_by=self.shift_by)
+        self.sim.adjust_sigma(
+            shift_by=self.shift_by, scale_r_cut=self.scale_r_cut
+        )
+
+
+def _unwrapped_positions(state):
+    """Unwrapped positions in tag order."""
+    with state.cpu_local_snapshot as snap:
+        order = snap.particles.rtag[: state.N_particles]
+        xyz = np.array(snap.particles.position[order], dtype=float)
+        image = np.array(snap.particles.image[order])
+    box = state.box
+    return calculations.unwrap_positions(xyz, image, (box.Lx, box.Ly, box.Lz))
 
 
 class BondCrossingMonitor(hoomd.custom.Action):
@@ -111,6 +129,9 @@ class BondCrossingMonitor(hoomd.custom.Action):
         Largest distance between bond midpoints that is checked.
     tol : float, default 0.1
         Largest separation of the bonds at the coplanar moment.
+    labels : array-like (n_particles,), optional
+        Bonds whose first particles share a label are not tested against
+        each other, e.g. chains in primitive path analysis.
 
     Attributes
     ----------
@@ -123,8 +144,9 @@ class BondCrossingMonitor(hoomd.custom.Action):
         Longest bond seen.
     """
 
-    def __init__(self, check_crossings=True, cutoff=1.5, tol=0.1):
+    def __init__(self, check_crossings=True, cutoff=1.5, tol=0.1, labels=None):
         self.check_crossings = check_crossings
+        self.labels = None if labels is None else np.asarray(labels)
         self.cutoff = cutoff
         self.tol = tol
         self.crossings = []
@@ -133,16 +155,8 @@ class BondCrossingMonitor(hoomd.custom.Action):
         self._prev = None
         self._bonds = None
 
-    def _unwrapped(self):
-        with self._state.cpu_local_snapshot as snap:
-            order = snap.particles.rtag[: self._state.N_particles]
-            xyz = np.array(snap.particles.position[order], dtype=float)
-            image = np.array(snap.particles.image[order])
-        box = self._state.box
-        return xyz + image * np.array([box.Lx, box.Ly, box.Lz])
-
     def act(self, timestep):
-        xyz = self._unwrapped()
+        xyz = _unwrapped_positions(self._state)
         if self._bonds is None:
             self._bonds = np.array(
                 self._state.get_snapshot().bonds.group, dtype=np.int64
@@ -180,6 +194,8 @@ class BondCrossingMonitor(hoomd.custom.Action):
         )
         b1, b2 = bonds[pairs[:, 0]], bonds[pairs[:, 1]]
         disjoint = ~(b1[:, :, None] == b2[:, None, :]).any(axis=(1, 2))
+        if self.labels is not None:
+            disjoint &= self.labels[b1[:, 0]] != self.labels[b2[:, 0]]
         pairs, b1, b2 = pairs[disjoint], b1[disjoint], b2[disjoint]
         shift = -L * np.round((mid[pairs[:, 1]] - mid[pairs[:, 0]]) / L)
 
@@ -208,3 +224,143 @@ class BondCrossingMonitor(hoomd.custom.Action):
         gap = np.linalg.norm(r + s[:, None] * u - q[:, None] * w, axis=1)
         hit = (s > 0) & (s < 1) & (q > 0) & (q < 1) & (gap < self.tol)
         return pairs[flip][hit]
+
+
+class ChainMonitor(hoomd.custom.Action):
+    """Per-chain conformational quantities, logged through a hoomd Logger.
+
+    Each quantity named in `quantities` is computed for every chain from
+    the current state, at most once per timestep, when a logger asks for
+    it. `add_to` registers its mean, standard deviation, minimum and maximum
+    over chains (scalar) and its per-chain values (sequence, so GSD only).
+    Quantities come from `flowermd.utils.calculations`. The action must be attached to the simulation, e.g. through a
+    `hoomd.write.CustomWriter`; `act` does nothing.
+
+    Available quantities:
+
+    - "end_to_end_sq": squared end-to-end distance.
+    - "radius_of_gyration_sq": squared radius of gyration.
+    - "contour_length": sum of the bond lengths.
+    - "bond_length_mean", "bond_length_std", "bond_length_max": statistics
+      of each chain's bond lengths.
+    - "end_displacement": largest distance either chain end has moved since
+      the first evaluation, or since `reset_reference`.
+
+    Parameters
+    ----------
+    chains : list of numpy.ndarray
+        Particle tags of each linear chain in contour order, at least two
+        beads each.
+    quantities : sequence of str, optional
+        Names of the quantities to compute; default all.
+
+    Raises
+    ------
+    ValueError
+        For an unknown quantity or a chain shorter than two beads.
+    """
+
+    quantities_available = (
+        "end_to_end_sq",
+        "radius_of_gyration_sq",
+        "contour_length",
+        "bond_length_mean",
+        "bond_length_std",
+        "bond_length_max",
+        "end_displacement",
+    )
+
+    def __init__(self, chains, quantities=None):
+        if quantities is None:
+            quantities = self.quantities_available
+        unknown = set(quantities) - set(self.quantities_available)
+        if unknown:
+            raise ValueError(f"Unknown quantities {sorted(unknown)}.")
+        if min(len(c) for c in chains) < 2:
+            raise ValueError("Every chain needs at least two beads.")
+        self.quantities = tuple(quantities)
+        self.chains = [np.asarray(c) for c in chains]
+        self.n_bonds = np.array([len(c) - 1 for c in self.chains])
+        self._ends = np.array([[c[0], c[-1]] for c in self.chains])
+        self._reference = None
+        self._timestep = None
+        self._values = {}
+
+    def act(self, timestep):
+        pass
+
+    def reset_reference(self):
+        """Measure end displacements from the current positions."""
+        self._reference = None
+        self._timestep = None
+
+    def values(self, name):
+        """Per-chain values of quantity `name` in the current state."""
+        if name not in self.quantities:
+            raise ValueError(f"{name!r} is not monitored.")
+        timestep = self._state._simulation.timestep
+        if timestep != self._timestep:
+            self._values = self._compute()
+            self._timestep = timestep
+        return self._values[name]
+
+    def add_to(
+        self,
+        logger,
+        statistics=("mean", "std", "min", "max"),
+        per_chain=True,
+        namespace="chains",
+    ):
+        """Register the monitored quantities with `logger`.
+
+        Parameters
+        ----------
+        logger : hoomd.logging.Logger
+        statistics : sequence of str, default ("mean", "std", "min", "max")
+            Scalar statistics over chains, logged as (namespace, quantity,
+            statistic).
+        per_chain : bool, default True
+            Also log per-chain values as (namespace, quantity, "values"),
+            if the logger accepts sequences.
+        namespace : str, default "chains"
+        """
+        reduce = {"mean": np.mean, "std": np.std, "min": np.min, "max": np.max}
+        sequence = hoomd.logging.LoggerCategories.sequence in logger.categories
+        for name in self.quantities:
+            for stat in statistics:
+                logger[(namespace, name, stat)] = (
+                    lambda n=name, f=reduce[stat]: float(f(self.values(n))),
+                    "scalar",
+                )
+            if per_chain and sequence:
+                logger[(namespace, name, "values")] = (
+                    lambda n=name: self.values(n),
+                    "sequence",
+                )
+
+    def _compute(self):
+        xyz = _unwrapped_positions(self._state)
+        box = self._state.box
+        args = (xyz, self.chains, (box.Lx, box.Ly, box.Lz))
+        wanted = set(self.quantities)
+        out = {}
+        if "end_to_end_sq" in wanted:
+            out["end_to_end_sq"] = calculations.end_to_end_sq(*args)
+        if "radius_of_gyration_sq" in wanted:
+            out["radius_of_gyration_sq"] = calculations.radius_of_gyration_sq(
+                *args
+            )
+        if "contour_length" in wanted:
+            out["contour_length"] = calculations.contour_lengths(*args)
+        if wanted & {"bond_length_mean", "bond_length_std", "bond_length_max"}:
+            stats = calculations.bond_length_stats(*args)
+            for name, value in zip(("mean", "std", "max"), stats):
+                out[f"bond_length_{name}"] = value
+        if "end_displacement" in wanted:
+            ends = xyz[self._ends]
+            if self._reference is None:
+                self._reference = ends
+            out["end_displacement"] = np.linalg.norm(
+                ends - self._reference, axis=2
+            ).max(1)
+        return {k: out[k] for k in self.quantities}

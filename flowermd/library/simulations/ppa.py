@@ -3,7 +3,6 @@
 import copy
 import warnings
 
-import freud
 import hoomd
 import numpy as np
 from scipy.sparse import coo_matrix
@@ -11,57 +10,11 @@ from scipy.sparse.csgraph import connected_components
 
 from flowermd.base.simulation import Simulation
 from flowermd.library.forcefields import KremerGrestBeadSpring
-from flowermd.utils import BondCrossingMonitor
-
-
-def linear_chains(n_particles, bonds):
-    """Index arrays of each linear chain, in contour order from one end.
-
-    Parameters
-    ----------
-    n_particles : int
-    bonds : numpy.ndarray (n_bonds, 2)
-
-    Returns
-    -------
-    list of numpy.ndarray
-
-    Raises
-    ------
-    ValueError
-        If a bead has more than two bonds or a chain is a ring.
-    """
-    bonds = np.asarray(bonds, dtype=np.int64).reshape(-1, 2)
-    degree = np.bincount(bonds.ravel(), minlength=n_particles)
-    if (degree > 2).any():
-        raise ValueError("Every bead must have at most two bonds.")
-    neighbors = [[] for _ in range(n_particles)]
-    for a, b in bonds:
-        neighbors[a].append(b)
-        neighbors[b].append(a)
-    graph = coo_matrix(
-        (np.ones(len(bonds)), (bonds[:, 0], bonds[:, 1])),
-        shape=(n_particles, n_particles),
-    )
-    n_chains, label = connected_components(graph, directed=False)
-    chains = []
-    for c in range(n_chains):
-        members = np.flatnonzero(label == c)
-        ends = members[degree[members] <= 1]
-        if len(ends) == 0:
-            raise ValueError("Rings have no primitive path.")
-        order, previous = [ends.min()], -1
-        while len(order) < len(members):
-            current = order[-1]
-            step = next(n for n in neighbors[current] if n != previous)
-            previous = current
-            order.append(step)
-        chains.append(np.array(order))
-    return chains
+from flowermd.utils import BondCrossingMonitor, ChainMonitor, calculations
 
 
 class PrimitivePathAnalysis(Simulation):
-    """Primitive path analysis (PPA) of linear bead-spring chains.
+    """HOOMD-Blue primitive path analysis (PPA) of linear bead-spring chains.
 
     Following Everaers et al., Science 303, 823 (2004) and the protocol of
     Sukumaran et al., J. Polym. Sci. B 43, 917 (2005): chain ends are held
@@ -98,6 +51,15 @@ class PrimitivePathAnalysis(Simulation):
     ----------
     chains : list of numpy.ndarray
         Particle indices of each chain in contour order.
+    chain_labels : numpy.ndarray
+        Chain index of each particle; crossings are only counted between
+        different chains.
+    chain_monitor : flowermd.utils.ChainMonitor
+        Contour length, end-to-end distance, bond-length std and max, and
+        end displacement per chain. It and ("ppa", "ne_classical"),
+        ("ppa", "ne_modified"), ("ppa", "uniform_chains") and
+        ("ppa", "diameter") are logged by the GSD and table writers at
+        `gsd_write_freq` and `log_write_freq`.
     """
 
     def __init__(
@@ -118,11 +80,12 @@ class PrimitivePathAnalysis(Simulation):
     ):
         frame = copy.deepcopy(initial_state)
         n = frame.particles.N
-        self.chains = linear_chains(n, frame.bonds.group)
+        self.chains = _linear_chains(n, frame.bonds.group)
         body = np.empty(n, dtype=np.int32)
         for i, chain in enumerate(self.chains):
             body[chain] = -2 - i
         frame.particles.body = body
+        self.chain_labels = -2 - body
         frame.particles.velocity = np.zeros((n, 3))
         frame.particles.types = ["A"]
         frame.particles.typeid = np.zeros(n, dtype=np.uint32)
@@ -156,6 +119,60 @@ class PrimitivePathAnalysis(Simulation):
         self.integrate_group = hoomd.filter.SetDifference(
             hoomd.filter.All(), hoomd.filter.Tags(ends.astype(np.uint32))
         )
+        self.uniform_tol = 0.006
+        self.chain_monitor = ChainMonitor(
+            self.chains,
+            quantities=(
+                "contour_length",
+                "end_to_end_sq",
+                "bond_length_std",
+                "bond_length_max",
+                "end_displacement",
+            ),
+        )
+        self.operations.writers.append(
+            hoomd.write.CustomWriter(
+                action=self.chain_monitor,
+                trigger=hoomd.trigger.Periodic(10**9),
+            )
+        )
+        for writer in self.operations.writers:
+            if isinstance(writer, hoomd.write.GSD):
+                self._add_ppa_loggables(writer.logger.logger)
+            elif isinstance(writer, hoomd.write.Table):
+                self._add_ppa_loggables(writer.logger)
+
+    def _add_ppa_loggables(self, logger):
+        """Log chain statistics, Ne, uniform chains and the diameter."""
+        monitor = self.chain_monitor
+        self.chain_monitor.add_to(logger)
+        bonds = monitor.n_bonds.mean()
+
+        def ne(estimator):
+            return calculations.entanglement_length(
+                monitor.values("contour_length"),
+                monitor.values("end_to_end_sq"),
+                bonds,
+                estimator,
+            )
+
+        for estimator in ("classical", "modified"):
+            logger[("ppa", f"ne_{estimator}")] = (
+                lambda e=estimator: ne(e),
+                "scalar",
+            )
+        logger[("ppa", "uniform_chains")] = (
+            lambda: int(
+                (monitor.values("bond_length_std") < self.uniform_tol).sum()
+            ),
+            "scalar",
+        )
+        logger[("ppa", "diameter")] = (lambda: float(self.diameter), "scalar")
+
+    @property
+    def diameter(self):
+        """Current interchain diameter (the WCA sigma)."""
+        return self._pair.params[("A", "A")]["sigma"]
 
     def _set_diameter(self, sigma):
         self._pair.params[("A", "A")] = {
@@ -164,37 +181,31 @@ class PrimitivePathAnalysis(Simulation):
         }
         self._pair.r_cut[("A", "A")] = 2 ** (1 / 6) * sigma
 
-    def _bond_vectors(self):
-        """Minimum-image bond vectors of each chain, in contour order."""
+    def _chain_args(self):
         snap = self.state.get_snapshot()
-        box = freud.box.Box.from_box(self.state.box)
-        xyz = snap.particles.position
-        return [box.wrap(xyz[c[1:]] - xyz[c[:-1]]) for c in self.chains]
+        box = self.state.box
+        return snap.particles.position, self.chains, (box.Lx, box.Ly, box.Lz)
 
     @property
     def primitive_path_lengths(self):
         """Contour length of each chain in its current conformation."""
-        return np.array(
-            [np.linalg.norm(v, axis=1).sum() for v in self._bond_vectors()]
-        )
+        return calculations.contour_lengths(*self._chain_args())
 
     @property
     def end_to_end_sq(self):
         """Squared end-to-end distance of each chain."""
-        return np.array([(v.sum(0) ** 2).sum() for v in self._bond_vectors()])
+        return calculations.end_to_end_sq(*self._chain_args())
 
     @property
     def bond_length_std(self):
         """Standard deviation of the bond lengths of each chain."""
-        return np.array(
-            [np.linalg.norm(v, axis=1).std() for v in self._bond_vectors()]
-        )
+        return calculations.bond_length_stats(*self._chain_args())[1]
 
     @property
     def max_bond_length(self):
         """Longest bond in the current conformation."""
-        return max(
-            np.linalg.norm(v, axis=1).max() for v in self._bond_vectors()
+        return float(
+            calculations.bond_length_stats(*self._chain_args())[2].max()
         )
 
     def entanglement_length(self, estimator="modified"):
@@ -203,9 +214,8 @@ class PrimitivePathAnalysis(Simulation):
         Parameters
         ----------
         estimator : str, default "modified"
-            "classical": (N - 1) <Re^2> / <Lpp>^2 (Everaers et al. 2004).
-            "modified": (N - 1) / (<Lpp^2> / <Re^2> - 1), the M-coil
-            estimator of Hoy, Foteinopoulou & Kroeger, PRE 80, 031803 (2009).
+            "classical" or "modified"; see
+            `flowermd.utils.calculations.entanglement_length`.
 
         Returns
         -------
@@ -216,14 +226,12 @@ class PrimitivePathAnalysis(Simulation):
         ValueError
             For an unknown estimator.
         """
-        bonds = np.mean([len(c) - 1 for c in self.chains])
-        lpp = self.primitive_path_lengths
-        re2 = self.end_to_end_sq.mean()
-        if estimator == "classical":
-            return bonds * re2 / lpp.mean() ** 2
-        if estimator == "modified":
-            return bonds / ((lpp**2).mean() / re2 - 1)
-        raise ValueError(f"Unknown estimator {estimator!r}.")
+        return calculations.entanglement_length(
+            self.primitive_path_lengths,
+            self.end_to_end_sq,
+            np.mean([len(c) - 1 for c in self.chains]),
+            estimator,
+        )
 
     def run_ppa(
         self,
@@ -249,14 +257,14 @@ class PrimitivePathAnalysis(Simulation):
         `damp_gamma`, then `n_steps` with drag `gamma`. With "fire", each
         stage runs FIRE in chunks of `chunk_steps` until it converges or
         `n_steps` have run. A `flowermd.utils.BondCrossingMonitor`, kept as
-        `self.monitor`, checks every `monitor_period` steps; a warning is
-        issued if a bond exceeds `max_bond_ratio` times the stage diameter
-        (chains cross only past sqrt(2) times it) or if crossings are found.
+        `self.monitor`, checks every `monitor_period` steps for crossings
+        between different chains. A warning is issued if a bond exceeds
+        `max_bond_ratio` times the stage diameter or if crossings are found.
 
         Parameters
         ----------
         method : str, default "langevin"
-            "langevin" or "fire".
+            Set the integration method used. Options are "langevin" or "fire".
         diameter_scales : sequence of float, default (1.0, 0.25)
         n_steps : int, default 1e5
             Steps per stage at drag `gamma`, or most FIRE steps per stage.
@@ -291,7 +299,10 @@ class PrimitivePathAnalysis(Simulation):
         """
         if method not in ("langevin", "fire"):
             raise ValueError(f"Unknown method {method!r}.")
-        self.monitor = BondCrossingMonitor(check_crossings=check_crossings)
+        self.uniform_tol = uniform_tol
+        self.monitor = BondCrossingMonitor(
+            check_crossings=check_crossings, labels=self.chain_labels
+        )
         writer = hoomd.write.CustomWriter(
             action=self.monitor,
             trigger=hoomd.trigger.Periodic(int(monitor_period)),
@@ -356,3 +367,49 @@ class PrimitivePathAnalysis(Simulation):
             stages.append(stage)
         self.operations.writers.remove(writer)
         return stages
+
+
+def _linear_chains(n_particles, bonds):
+    """Index arrays of each linear chain, in contour order from one end.
+
+    Parameters
+    ----------
+    n_particles : int
+    bonds : numpy.ndarray (n_bonds, 2)
+
+    Returns
+    -------
+    list of numpy.ndarray
+
+    Raises
+    ------
+    ValueError
+        If a bead has more than two bonds or a chain is a ring.
+    """
+    bonds = np.asarray(bonds, dtype=np.int64).reshape(-1, 2)
+    degree = np.bincount(bonds.ravel(), minlength=n_particles)
+    if (degree > 2).any():
+        raise ValueError("Every bead must have at most two bonds.")
+    neighbors = [[] for _ in range(n_particles)]
+    for a, b in bonds:
+        neighbors[a].append(b)
+        neighbors[b].append(a)
+    graph = coo_matrix(
+        (np.ones(len(bonds)), (bonds[:, 0], bonds[:, 1])),
+        shape=(n_particles, n_particles),
+    )
+    n_chains, label = connected_components(graph, directed=False)
+    chains = []
+    for c in range(n_chains):
+        members = np.flatnonzero(label == c)
+        ends = members[degree[members] <= 1]
+        if len(ends) == 0:
+            raise ValueError("Rings have no primitive path.")
+        order, previous = [ends.min()], -1
+        while len(order) < len(members):
+            current = order[-1]
+            step = next(n for n in neighbors[current] if n != previous)
+            previous = current
+            order.append(step)
+        chains.append(np.array(order))
+    return chains
